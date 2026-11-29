@@ -2,10 +2,10 @@
 
 use std::{
     cmp::min,
-    io::{Cursor, Error as IoError, ErrorKind, Result as IoResult},
+    io::{Error as IoError, ErrorKind, Result as IoResult},
     mem,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use futures::{AsyncRead, AsyncWrite};
@@ -17,11 +17,12 @@ use crate::{
     crypto::{Decrypt, Encrypt},
     entropy,
     err::{Res, duplicate_io},
-    export_secret, make_aead, random,
+    export_secret, make_aead, random, request_header,
 };
 
 /// The info string for a chunked request.
 pub(crate) const INFO_REQUEST: &[u8] = b"message/bhttp chunked request";
+const REQUEST_INFO_LEN: usize = INFO_REQUEST.len() + 1 + REQUEST_HEADER_LEN;
 /// The exporter label for a chunked response.
 pub(crate) const LABEL_RESPONSE: &[u8] = b"message/bhttp chunked response";
 /// The length of the plaintext of the largest chunk that is permitted.
@@ -46,6 +47,7 @@ struct ChunkWriter<D, E> {
     dst: D,
     cipher: E,
     buf: Vec<u8>,
+    offset: usize,
     closed: bool,
 }
 
@@ -73,33 +75,19 @@ impl<D: AsyncWrite, C: Encrypt> ChunkWriter<D, C> {
         this: &mut ChunkWriterProjection<'_, D, C>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), IoError>> {
-        if this.buf.is_empty() {
-            return Poll::Ready(Ok(()));
-        }
-        loop {
-            match this.dst.as_mut().poll_write(cx, &this.buf[..]) {
+        while *this.offset < this.buf.len() {
+            match this.dst.as_mut().poll_write(cx, &this.buf[*this.offset..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(len)) => {
-                    if len < this.buf.len() {
-                        // We've written something to the underlying writer,
-                        // which is probably blocked.
-                        // We could return `Poll::Pending`,
-                        // but that would mean taking responsibility
-                        // for calling `cx.waker().wake()`
-                        // when more space comes available.
-                        //
-                        // So, rather than do that, loop.
-                        // If the underlying writer is truly blocked,
-                        // it assumes responsibility for waking the task.
-                        *this.buf = this.buf.split_off(len);
-                    } else {
-                        this.buf.clear();
-                        return Poll::Ready(Ok(()));
-                    }
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(ErrorKind::WriteZero.into()));
                 }
+                Poll::Ready(Ok(len)) => *this.offset += len,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             }
         }
+        this.buf.clear();
+        *this.offset = 0;
+        Poll::Ready(Ok(()))
     }
 
     fn write_chunk(
@@ -132,9 +120,11 @@ impl<D: AsyncWrite, C: Encrypt> ChunkWriter<D, C> {
                 Poll::Pending => {
                     *this.buf = ct;
                 }
-                Poll::Ready(Ok(w)) => {
-                    *this.buf = ct.split_off(w);
+                Poll::Ready(Ok(w)) if w < ct.len() => {
+                    *this.offset = w;
+                    *this.buf = ct;
                 }
+                Poll::Ready(Ok(_)) => {}
                 Poll::Ready(e @ Err(_)) => return e,
             }
         }
@@ -158,10 +148,7 @@ impl<D: AsyncWrite, C: Encrypt> AsyncWrite for ChunkWriter<D, C> {
         }
 
         // We have buffered data, so dump it into the output directly.
-        let flushed = Self::flush(&mut this, cx);
-        if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-            return flushed.map(|_| unreachable!());
-        }
+        ready!(Self::flush(&mut this, cx))?;
 
         // Now encipher a chunk.
         let len = min(input.len(), MAX_CHUNK_PLAINTEXT);
@@ -170,32 +157,18 @@ impl<D: AsyncWrite, C: Encrypt> AsyncWrite for ChunkWriter<D, C> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         let mut this = self.project();
-        let flushed = Self::flush(&mut this, cx);
-        if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-            flushed.map(|_| unreachable!())
-        } else {
-            this.dst.as_mut().poll_flush(cx)
-        }
+        ready!(Self::flush(&mut this, cx))?;
+        this.dst.as_mut().poll_flush(cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         let mut this = self.project();
-        let flushed = Self::flush(&mut this, cx);
-        if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-            return flushed;
-        }
+        ready!(Self::flush(&mut this, cx))?;
 
         if !*this.closed {
             *this.closed = true;
-            if let Err(e) = Self::write_chunk(&mut this, cx, &[], true) {
-                return Poll::Ready(Err(e));
-            }
-            // `write_chunk` might have buffered some data after being blocked.
-            // We have to try to write that out here (see `flush()` for details).
-            let flushed = Self::flush(&mut this, cx);
-            if matches!(flushed, Poll::Pending | Poll::Ready(Err(_))) {
-                return flushed;
-            }
+            Self::write_chunk(&mut this, cx, &[], true)?;
+            ready!(Self::flush(&mut this, cx))?;
         }
         this.dst.as_mut().poll_close(cx)
     }
@@ -210,20 +183,21 @@ pub struct ClientRequest<D> {
 impl<D> ClientRequest<D> {
     /// Start the processing of a stream.
     pub fn start(dst: D, config: HpkeConfig, key_id: KeyId, pk: &PublicKey) -> Res<Self> {
-        let info = build_info(INFO_REQUEST, key_id, config)?;
+        let header = request_header(key_id, config);
+        let info = build_info::<REQUEST_INFO_LEN>(INFO_REQUEST, &header);
         let hpke = HpkeS::new(config, pk, &info)?;
 
-        let mut header = Vec::from(&info[INFO_REQUEST.len() + 1..]);
-        debug_assert_eq!(header.len(), REQUEST_HEADER_LEN);
-
-        let mut e = hpke.enc()?;
-        header.append(&mut e);
+        let enc = hpke.enc()?;
+        let mut buf = Vec::with_capacity(header.len() + enc.len());
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(enc);
 
         Ok(Self {
             writer: ChunkWriter {
                 dst,
                 cipher: hpke,
-                buf: header,
+                buf,
+                offset: 0,
                 closed: false,
             },
         })
@@ -236,7 +210,7 @@ impl<D> ClientRequest<D> {
     /// That includes the round trip time between client and gateway,
     /// which might reveal information about the location of the client.
     pub fn response<R>(&self, src: R) -> Res<ClientResponse<R>> {
-        let enc = self.writer.cipher.enc()?;
+        let enc = self.writer.cipher.enc()?.to_vec();
         let secret = export_secret(
             &self.writer.cipher,
             LABEL_RESPONSE,
@@ -578,8 +552,8 @@ impl ChunkReader {
                 output.copy_from_slice(&pt[..output.len()]);
                 // Buffer any undelivered cleartext data.
                 *self = Self::CleartextData {
-                    buf: pt[output.len()..].to_vec(),
-                    offset: 0,
+                    buf: pt,
+                    offset: output.len(),
                     last,
                 };
                 output.len()
@@ -605,12 +579,12 @@ impl ChunkReader {
 
 enum ServerRequestState {
     HpkeConfig {
-        buf: [u8; 7],
+        buf: [u8; REQUEST_HEADER_LEN],
         read: usize,
     },
     Enc {
         config: HpkeConfig,
-        info: Vec<u8>,
+        header: [u8; REQUEST_HEADER_LEN],
         read: usize,
     },
     Body {
@@ -635,7 +609,7 @@ impl<S> ServerRequest<S> {
             key_config,
             enc: Vec::new(),
             state: ServerRequestState::HpkeConfig {
-                buf: [0; 7],
+                buf: [0; REQUEST_HEADER_LEN],
                 read: 0,
             },
         }
@@ -663,6 +637,7 @@ impl<S> ServerRequest<S> {
                 dst,
                 cipher: aead,
                 buf: response_nonce,
+                offset: 0,
                 closed: false,
             },
         })
@@ -683,22 +658,15 @@ impl<S: AsyncRead> ServerRequest<S> {
             return res;
         }
 
-        let config = match this
-            .key_config
-            .decode_hpke_config(&mut Cursor::new(&buf[..]))
-        {
+        let config = match this.key_config.decode_hpke_config(buf) {
             Ok(cfg) => cfg,
-            Err(e) => return Some(ioerror(e)),
-        };
-        let info = match build_info(INFO_REQUEST, this.key_config.key_id, config) {
-            Ok(info) => info,
             Err(e) => return Some(ioerror(e)),
         };
         this.enc.resize(config.kem().n_enc(), 0);
 
         *this.state = ServerRequestState::Enc {
             config,
-            info,
+            header: *buf,
             read: 0,
         };
         None
@@ -708,7 +676,12 @@ impl<S: AsyncRead> ServerRequest<S> {
         this: &mut ServerRequestProjection<'_, S>,
         cx: &mut Context<'_>,
     ) -> Option<Poll<IoResult<usize>>> {
-        let ServerRequestState::Enc { config, info, read } = this.state else {
+        let ServerRequestState::Enc {
+            config,
+            header,
+            read,
+        } = this.state
+        else {
             return None;
         };
 
@@ -717,12 +690,13 @@ impl<S: AsyncRead> ServerRequest<S> {
             return res;
         }
 
+        let info = build_info::<REQUEST_INFO_LEN>(INFO_REQUEST, header);
         let hpke = match HpkeR::new(
             *config,
             &this.key_config.pk,
             this.key_config.sk.as_ref().unwrap(),
             this.enc,
-            info,
+            &info,
         ) {
             Ok(hpke) => hpke,
             Err(e) => return Some(ioerror(e)),
@@ -874,7 +848,7 @@ mod test {
     use pin_project::pin_project;
     use sync_async::{Dribble, Pipe, SplitAt, Stutter, SyncRead, SyncResolve, Unadapt};
 
-    use super::{ChunkWriter, HpkeConfig, INFO_REQUEST, build_info};
+    use super::{ChunkWriter, HpkeConfig, REQUEST_HEADER_LEN, request_header};
     use crate::{
         ClientRequest, Error, KeyConfig, Server, SymmetricSuite,
         hpke::{Aead, Kdf, Kem},
@@ -947,15 +921,14 @@ mod test {
             (KEY_ID, kem, Kdf::HkdfSha384, aead, Error::Unsupported),
         ] {
             let config = HpkeConfig::new(kem, kdf, aead);
-            let mut info = build_info(INFO_REQUEST, key_id, config).unwrap();
-            info.push(0);
-            let request = &info[INFO_REQUEST.len() + 1..];
-            let error = server.decapsulate(request).err().unwrap();
+            let mut request = [0; REQUEST_HEADER_LEN + 1];
+            request[..REQUEST_HEADER_LEN].copy_from_slice(&request_header(key_id, config));
+            let error = server.decapsulate(&request).unwrap_err();
             assert_eq!(discriminant(&error), discriminant(&expected));
 
             let error = server
                 .clone()
-                .decapsulate_stream(request)
+                .decapsulate_stream(request.as_slice())
                 .read(&mut [0])
                 .sync_resolve()
                 .unwrap_err();
@@ -1265,6 +1238,21 @@ mod test {
 
         let mut client_response = client_request.response(&enc_response[..]).unwrap();
         assert_eq!(client_response.sync_read_to_end(), b"onetwo");
+    }
+
+    #[test]
+    fn header_write_zero_returns_error() {
+        init();
+        let mut config = make_config();
+        let client = ClientRequest::from_config(&mut config).unwrap();
+        let dst = futures::io::Cursor::new(&mut [][..]);
+        let mut request = client.encapsulate_stream(dst).unwrap();
+        let error = request.write(b"x").sync_resolve().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+        assert_eq!(
+            request.flush().sync_resolve().unwrap_err().kind(),
+            ErrorKind::WriteZero
+        );
     }
 
     #[test]

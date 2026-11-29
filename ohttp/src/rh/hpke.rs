@@ -193,16 +193,17 @@ macro_rules! hpke_contexts {
         }
 
         impl SenderContext {
-            fn seal(&mut self, plaintext: &mut [u8], aad: &[u8]) -> Res<Vec<u8>> {
-                let buf = InOutBuf::from(plaintext);
-                Ok(match self {
+            fn seal(&mut self, ciphertext: &mut Vec<u8>, aad: &[u8]) -> Res<()> {
+                let buf = InOutBuf::from(ciphertext.as_mut_slice());
+                match self {
                     $(
                         Self::$variant(context) => {
                             let tag = context.seal_inout_detached(buf, aad)?;
-                            Vec::from(tag.to_bytes().as_slice())
+                            ciphertext.extend_from_slice(tag.to_bytes().as_slice());
                         }
                     )*
-                })
+                }
+                Ok(())
             }
 
             fn export(&self, info: &[u8], out_buf: &mut [u8]) -> Res<()> {
@@ -347,19 +348,19 @@ impl HpkeS {
         self.config
     }
 
-    /// Get the encapsulated KEM secret.
+    /// Borrow the wire-encoded KEM encapsulation.
     #[allow(clippy::unnecessary_wraps)]
-    pub fn enc(&self) -> Res<Vec<u8>> {
-        Ok(self.enc.clone())
+    pub fn enc(&self) -> Res<&[u8]> {
+        Ok(&self.enc)
     }
 }
 
 impl Encrypt for HpkeS {
     fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
-        let mut buf = pt.to_owned();
-        let mut tag = self.context.seal(&mut buf, aad)?;
-        buf.append(&mut tag);
-        Ok(buf)
+        let mut ciphertext = Vec::with_capacity(pt.len() + self.config.aead().n_t());
+        ciphertext.extend_from_slice(pt);
+        self.context.seal(&mut ciphertext, aad)?;
+        Ok(ciphertext)
     }
 
     fn alg(&self) -> Aead {
@@ -442,7 +443,7 @@ mod test {
         let cfg = Config::default();
         let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();
         let hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &hpke_s.enc().unwrap(), INFO).unwrap();
+        let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, hpke_s.enc().unwrap(), INFO).unwrap();
     }
 
     #[allow(clippy::similar_names)] // for sk_x and pk_x
@@ -459,11 +460,10 @@ mod test {
 
         // Send
         let mut hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let enc = hpke_s.enc().unwrap();
         let ct = hpke_s.seal(AAD, PT).unwrap();
 
         // Receive
-        let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &enc, INFO).unwrap();
+        let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, hpke_s.enc().unwrap(), INFO).unwrap();
         let pt = hpke_r.open(AAD, &ct).unwrap();
         assert_eq!(&pt[..], PT);
     }
