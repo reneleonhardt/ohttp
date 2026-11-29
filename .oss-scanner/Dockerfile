@@ -37,10 +37,8 @@ RUN CARGO_NET_OFFLINE=false cargo generate-lockfile \
     && CARGO_NET_OFFLINE=false cargo fetch \
     && MSRV=$(sed -ne 's/^rust-version *= *"//;T;s/".*$//;p' Cargo.toml) \
     && for v in stable "$MSRV"; do \
-         cargo "+$v" build --workspace --all-targets -F stream \
-         && cargo "+$v" clippy --tests -F stream \
+         cargo "+$v" clippy --tests -F stream \
          && cargo "+$v" test --no-run -F stream \
-         && cargo "+$v" build --workspace --all-targets --no-default-features --features nss,http,client,server,stream \
          && cargo "+$v" clippy --tests --no-default-features --features nss,http,client,server,stream \
          && cargo "+$v" test --no-run --no-default-features --features nss,http,client,server,stream \
          || exit 1; \
