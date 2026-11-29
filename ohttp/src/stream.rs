@@ -542,7 +542,8 @@ impl ChunkReader {
             let last = *length == 0;
             if buf.is_empty() {
                 let sz = if last {
-                    MAX_CHUNK_PLAINTEXT + cipher.alg().n_t()
+                    // Leave room to detect an oversized final chunk.
+                    MAX_CHUNK_PLAINTEXT + cipher.alg().n_t() + 1
                 } else {
                     *length
                 };
@@ -560,6 +561,9 @@ impl ChunkReader {
                 }
                 Poll::Ready(Ok(r)) => {
                     *offset += r;
+                    if last && *offset == buf.len() {
+                        return ioerror(Error::ChunkTooLarge);
+                    }
                     if last || *offset < *length {
                         continue; // Keep reading
                     }
@@ -1261,6 +1265,39 @@ mod test {
 
         let mut client_response = client_request.response(&enc_response[..]).unwrap();
         assert_eq!(client_response.sync_read_to_end(), b"onetwo");
+    }
+
+    #[test]
+    fn final_chunk_size_limit() {
+        init();
+        let max = super::MAX_CHUNK_PLAINTEXT;
+        for len in [max, max + 1] {
+            let (mut response, mut src, client) = exchange(make_config());
+            response.flush().sync_resolve().unwrap();
+            let plaintext = vec![7; len];
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut writer = Pin::new(&mut response.writer).project();
+            ChunkWriter::write_chunk(&mut writer, &mut cx, &plaintext, true).unwrap();
+            response.flush().sync_resolve().unwrap();
+            let wire = src.sync_read_to_end();
+
+            let mut received = Vec::new();
+            let result = client
+                .response(wire.as_slice())
+                .unwrap()
+                .read_to_end(&mut received)
+                .sync_resolve();
+            if len == max {
+                assert_eq!(result.unwrap(), max);
+                assert_eq!(received, plaintext);
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(Error::ChunkTooLarge)
+                ));
+            }
+        }
     }
 
     /// Build a response that includes a zero-length non-final chunk.

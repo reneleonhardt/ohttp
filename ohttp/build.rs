@@ -328,9 +328,9 @@ mod nss {
         let bindings = builder.generate().expect("unable to generate bindings");
         let source = bindings.to_string();
         if base == "nss_p11"
-            && source.contains("pub fn PK11_CreatePrivateKeyFromTemplate")
-            && source.contains("pub const CKK_NSS_HYBRID_KEM")
-            && source.contains("pub const CKP_NSS_HYBRID_KEM_MLKEM768_X25519")
+            && source.contains("pub fn PK11_CreatePrivateKeyFromTemplate(")
+            && source.contains("pub const CKK_NSS_HYBRID_KEM:")
+            && source.contains("pub const CKP_NSS_HYBRID_KEM_MLKEM768_X25519:")
         {
             println!("cargo:rustc-cfg=nss_xwing_key_import");
         }
