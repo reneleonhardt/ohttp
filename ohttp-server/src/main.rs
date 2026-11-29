@@ -39,6 +39,7 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
 
 #[derive(Debug, StructOpt)]
 #[structopt(name = "ohttp-server", about = "Serve oblivious HTTP requests.")]
+#[allow(clippy::struct_excessive_bools)] // These fields represent command-line flags.
 struct Args {
     /// The address to bind to.
     #[structopt(default_value = "127.0.0.1:9443")]
@@ -55,6 +56,10 @@ struct Args {
     /// Advertise X-Wing and a classical X25519 fallback (requires rust-hpke).
     #[structopt(long, conflicts_with = "x25519")]
     x25519_fallback: bool,
+
+    /// Require AES-256-GCM for OHTTP.
+    #[structopt(long = "aes-256-gcm")]
+    aes_256_gcm: bool,
 
     /// Certificate to use for serving.
     #[structopt(long, short = "c", default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/server.crt"))]
@@ -78,7 +83,7 @@ impl Args {
         std::iter::once(primary)
             .chain(self.x25519_fallback.then_some(Kem::X25519Sha256))
             .zip(0..)
-            .map(|(kem, key_id)| new_server(key_id, kem).map_err(Into::into))
+            .map(|(kem, key_id)| new_server(key_id, kem, self.aes_256_gcm).map_err(Into::into))
             .collect()
     }
 
@@ -91,15 +96,17 @@ impl Args {
     }
 }
 
-fn new_server(key_id: u8, kem: Kem) -> Result<OhttpServer, ohttp::Error> {
-    let aeads = if kem == Kem::XWing {
-        [Aead::ChaCha20Poly1305, Aead::Aes128Gcm]
+fn new_server(key_id: u8, kem: Kem, aes_256_gcm: bool) -> Result<OhttpServer, ohttp::Error> {
+    let aeads: &[Aead] = if aes_256_gcm {
+        &[Aead::Aes256Gcm]
+    } else if kem == Kem::XWing {
+        &[Aead::ChaCha20Poly1305, Aead::Aes128Gcm]
     } else {
-        [Aead::Aes128Gcm, Aead::ChaCha20Poly1305]
+        &[Aead::Aes128Gcm, Aead::ChaCha20Poly1305]
     };
     let symmetric = aeads
-        .into_iter()
-        .map(|aead| SymmetricSuite::new(Kdf::HkdfSha256, aead))
+        .iter()
+        .map(|&aead| SymmetricSuite::new(Kdf::HkdfSha256, aead))
         .collect();
     OhttpServer::new(KeyConfig::new(key_id, kem, symmetric)?)
 }
@@ -203,9 +210,12 @@ async fn main() -> Res<()> {
 
 #[cfg(test)]
 mod tests {
-    use ohttp::ClientRequest;
+    use ohttp::{ClientRequest, Error};
 
-    use super::{Args, Cursor, Kem, KeyConfig, Message, Mode, StatusCode, StructOpt};
+    use super::{
+        Aead, Args, Cursor, Kdf, Kem, KeyConfig, Message, Mode, StatusCode, StructOpt,
+        SymmetricSuite,
+    };
 
     #[test]
     fn gateway_key_defaults_and_x25519_opt_in() {
@@ -226,6 +236,54 @@ mod tests {
                 configs[0].encode().unwrap()[1..3],
                 u16::from(kem).to_be_bytes()
             );
+            assert!(matches!(
+                configs[0].select(SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes256Gcm)),
+                Err(Error::Unsupported)
+            ));
+        }
+    }
+
+    #[test]
+    fn gateway_can_require_aes_256_gcm() {
+        ohttp::init();
+        let mut flags = vec!["ohttp-server", "--aes-256-gcm"];
+        if cfg!(feature = "rust-hpke") {
+            flags.push("--x25519-fallback");
+        }
+        let args = Args::from_iter_safe(flags).unwrap();
+        let servers = args.servers();
+        let suite = |aead| SymmetricSuite::new(Kdf::HkdfSha256, aead);
+        if cfg!(feature = "nss")
+            && matches!(
+                KeyConfig::new(0, Kem::X25519Sha256, vec![suite(Aead::Aes256Gcm)]),
+                Err(Error::Unsupported)
+            )
+        {
+            let err = servers.err().unwrap();
+            assert!(matches!(
+                err.downcast_ref::<Error>(),
+                Some(Error::Unsupported)
+            ));
+            return;
+        }
+        let servers = servers.unwrap();
+        let list = super::key_config_list(&servers).unwrap();
+        let mut configs = KeyConfig::decode_list(&list).unwrap();
+        assert_eq!(configs.len(), 1 + usize::from(args.x25519_fallback));
+        for (server, config) in servers.iter().zip(&mut configs) {
+            for aead in [Aead::Aes128Gcm, Aead::ChaCha20Poly1305] {
+                assert!(matches!(
+                    config.select(suite(aead)),
+                    Err(Error::Unsupported)
+                ));
+            }
+            let client = ClientRequest::from_config(config).unwrap();
+            let (request, response) = client.encapsulate(b"request").unwrap();
+            assert_eq!(request[5..7], u16::from(Aead::Aes256Gcm).to_be_bytes());
+            let (clear, reply) = server.decapsulate(&request).unwrap();
+            assert_eq!(clear, b"request");
+            let reply = reply.encapsulate(b"response").unwrap();
+            assert_eq!(response.decapsulate(&reply).unwrap(), b"response");
         }
     }
 

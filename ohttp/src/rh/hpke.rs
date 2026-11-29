@@ -193,8 +193,8 @@ macro_rules! hpke_contexts {
         }
 
         impl SenderContext {
-            fn seal(&mut self, ciphertext: &mut Vec<u8>, aad: &[u8]) -> Res<()> {
-                let buf = InOutBuf::from(ciphertext.as_mut_slice());
+            fn seal(&mut self, ciphertext: &mut Vec<u8>, start: usize, aad: &[u8]) -> Res<()> {
+                let buf = InOutBuf::from(&mut ciphertext[start..]);
                 match self {
                     $(
                         Self::$variant(context) => {
@@ -358,9 +358,18 @@ impl HpkeS {
 impl Encrypt for HpkeS {
     fn seal(&mut self, aad: &[u8], pt: &[u8]) -> Res<Vec<u8>> {
         let mut ciphertext = Vec::with_capacity(pt.len() + self.config.aead().n_t());
-        ciphertext.extend_from_slice(pt);
-        self.context.seal(&mut ciphertext, aad)?;
+        self.seal_into(aad, pt, &mut ciphertext)?;
         Ok(ciphertext)
+    }
+
+    fn seal_into(&mut self, aad: &[u8], pt: &[u8], out: &mut Vec<u8>) -> Res<()> {
+        let start = out.len();
+        out.extend_from_slice(pt);
+        if let Err(error) = self.context.seal(out, start, aad) {
+            out.truncate(start);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn alg(&self) -> Aead {

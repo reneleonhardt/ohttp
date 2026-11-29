@@ -12,8 +12,8 @@ use futures::{AsyncRead, AsyncWrite};
 use pin_project::pin_project;
 
 use crate::{
-    Aead, Error, HpkeConfig, HpkeR, HpkeS, KeyConfig, KeyId, Mode, PublicKey, REQUEST_HEADER_LEN,
-    SymKey, build_info,
+    Aead, Error, HpkeConfig, HpkeR, HpkeS, KeyConfig, KeyId, MAX_ENTROPY, Mode, PublicKey,
+    REQUEST_HEADER_LEN, SymKey, build_info,
     crypto::{Decrypt, Encrypt},
     entropy,
     err::{Res, duplicate_io},
@@ -29,10 +29,6 @@ pub(crate) const LABEL_RESPONSE: &[u8] = b"message/bhttp chunked response";
 const MAX_CHUNK_PLAINTEXT: usize = 1 << 14;
 const CHUNK_AAD: &[u8] = b"";
 const FINAL_CHUNK_AAD: &[u8] = b"final";
-/// The largest response nonce, `max(Nn, Nk)`, over all supported AEADs.
-/// AES-256-GCM and ChaCha20-Poly1305 have `Nk = 32`.
-const MAX_ENTROPY: usize = 32;
-
 #[allow(clippy::unnecessary_wraps)]
 fn ioerror<T, E>(e: E) -> Poll<IoResult<T>>
 where

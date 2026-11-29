@@ -64,6 +64,8 @@ const REQUEST_INFO_LEN: usize = INFO_REQUEST.len() + 1 + REQUEST_HEADER_LEN;
 const LABEL_RESPONSE: &[u8] = b"message/bhttp response";
 const INFO_KEY: &[u8] = b"key";
 const INFO_NONCE: &[u8] = b"nonce";
+/// The largest response nonce, `max(Nn, Nk)`, over all supported AEADs.
+const MAX_ENTROPY: usize = 32;
 
 /// The type of a key identifier.
 pub type KeyId = u8;
@@ -156,9 +158,7 @@ impl ClientRequest {
         enc_request.extend_from_slice(&header);
 
         enc_request.extend_from_slice(hpke.enc()?);
-
-        let mut ct = hpke.seal(&[], request)?;
-        enc_request.append(&mut ct);
+        hpke.seal_into(&[], request, &mut enc_request)?;
 
         debug_assert_eq!(expected_len, enc_request.len());
         Ok((enc_request, ClientResponse { hpke }))
@@ -235,12 +235,16 @@ fn export_secret<E: Exporter>(exp: &E, label: &[u8], cfg: HpkeConfig) -> Res<Sym
 }
 
 fn make_aead(mode: Mode, cfg: HpkeConfig, secret: &SymKey, enc: &[u8], nonce: &[u8]) -> Res<Aead> {
-    let mut salt = Vec::with_capacity(enc.len() + nonce.len());
-    salt.extend_from_slice(enc);
-    salt.extend_from_slice(nonce);
+    let mut salt = [0; hpke::Kem::XWing.n_enc() + MAX_ENTROPY];
+    let salt = salt
+        .get_mut(..enc.len() + nonce.len())
+        .ok_or(Error::Internal)?;
+    let (enc_salt, nonce_salt) = salt.split_at_mut(enc.len());
+    enc_salt.copy_from_slice(enc);
+    nonce_salt.copy_from_slice(nonce);
 
     let hkdf = Hkdf::new(cfg.kdf());
-    let prk = hkdf.extract(&salt, secret)?;
+    let prk = hkdf.extract(salt, secret)?;
 
     let key = hkdf.expand_key(&prk, INFO_KEY, KeyMechanism::Aead(cfg.aead()))?;
     let iv = hkdf.expand_data(&prk, INFO_NONCE, cfg.aead().n_n())?;

@@ -76,6 +76,9 @@ list and `ohttp` clients prefer X-Wing when they support it. The `nss` server
 uses classical X25519. NSS clients can use X-Wing when their NSS library
 supports it.
 
+Pass `--aes-256-gcm` to require AES-256-GCM for every advertised OHTTP key.
+The gateway fails to start if its HPKE backend cannot use that suite.
+
 
 ## Getting and Building With NSS
 
