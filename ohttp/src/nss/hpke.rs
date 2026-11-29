@@ -136,14 +136,13 @@ impl HpkeS {
         self.config
     }
 
-    /// Get the encapsulated KEM secret.
-    pub fn enc(&self) -> Res<Vec<u8>> {
+    /// Borrow the wire-encoded KEM encapsulation.
+    pub fn enc(&self) -> Res<&[u8]> {
         let v = unsafe { sys::PK11_HPKE_GetEncapPubKey(self.context.ptr()) };
         let r = unsafe { v.as_ref() }.ok_or_else(|| Error::from(SEC_ERROR_INVALID_ARGS))?;
-        // This is just an alias, so we can't use `Item`.
         let len = usize::try_from(r.len).unwrap();
-        let slc = unsafe { std::slice::from_raw_parts(r.data, len) };
-        Ok(Vec::from(slc))
+        // The initialized HPKE context owns the encapsulation until it is destroyed.
+        Ok(unsafe { std::slice::from_raw_parts(r.data, len) })
     }
 }
 
@@ -384,7 +383,7 @@ mod test {
         let cfg = Config::default();
         let (sk_r, pk_r) = generate_key_pair(cfg.kem()).unwrap();
         let hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &hpke_s.enc().unwrap(), INFO).unwrap();
+        let _hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, hpke_s.enc().unwrap(), INFO).unwrap();
     }
 
     #[allow(clippy::similar_names)] // for sk_x and pk_x
@@ -400,11 +399,10 @@ mod test {
 
         // Send
         let mut hpke_s = HpkeS::new(cfg, &pk_r, INFO).unwrap();
-        let enc = hpke_s.enc().unwrap();
         let ct = hpke_s.seal(AAD, PT).unwrap();
 
         // Receive
-        let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, &enc, INFO).unwrap();
+        let mut hpke_r = HpkeR::new(cfg, &pk_r, &sk_r, hpke_s.enc().unwrap(), INFO).unwrap();
         let pt = hpke_r.open(AAD, &ct).unwrap();
         assert_eq!(&pt[..], PT);
     }

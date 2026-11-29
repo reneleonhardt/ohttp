@@ -25,14 +25,9 @@ pub mod stream;
 ))]
 mod xwing_kat;
 
-use std::{
-    cmp::max,
-    convert::TryFrom,
-    io::{Cursor, Read},
-    mem::size_of,
-};
+use std::{cmp::max, convert::TryFrom, io, mem::size_of};
 
-use byteorder::{NetworkEndian, WriteBytesExt};
+use byteorder::{ByteOrder, NetworkEndian};
 use crypto::{Decrypt, Encrypt};
 use log::trace;
 
@@ -65,9 +60,12 @@ use crate::{
 /// The request header is a `KeyId` and 2 each for KEM, KDF, and AEAD identifiers
 const REQUEST_HEADER_LEN: usize = size_of::<KeyId>() + 6;
 const INFO_REQUEST: &[u8] = b"message/bhttp request";
+const REQUEST_INFO_LEN: usize = INFO_REQUEST.len() + 1 + REQUEST_HEADER_LEN;
 const LABEL_RESPONSE: &[u8] = b"message/bhttp response";
 const INFO_KEY: &[u8] = b"key";
 const INFO_NONCE: &[u8] = b"nonce";
+/// The largest response nonce, `max(Nn, Nk)`, over all supported AEADs.
+const MAX_ENTROPY: usize = 32;
 
 /// The type of a key identifier.
 pub type KeyId = u8;
@@ -77,17 +75,21 @@ pub fn init() {
     nss::init();
 }
 
-/// Construct the info parameter we use to initialize an `HpkeS` instance.
-fn build_info(label: &[u8], key_id: KeyId, config: HpkeConfig) -> Res<Vec<u8>> {
-    let mut info = Vec::with_capacity(label.len() + 1 + REQUEST_HEADER_LEN);
-    info.extend_from_slice(label);
-    info.push(0);
-    info.write_u8(key_id)?;
-    info.write_u16::<NetworkEndian>(u16::from(config.kem()))?;
-    info.write_u16::<NetworkEndian>(u16::from(config.kdf()))?;
-    info.write_u16::<NetworkEndian>(u16::from(config.aead()))?;
-    trace!("HPKE info: {}", hex::encode(&info));
-    Ok(info)
+fn request_header(key_id: KeyId, config: HpkeConfig) -> [u8; REQUEST_HEADER_LEN] {
+    let mut header = [key_id; REQUEST_HEADER_LEN];
+    NetworkEndian::write_u16(&mut header[1..3], u16::from(config.kem()));
+    NetworkEndian::write_u16(&mut header[3..5], u16::from(config.kdf()));
+    NetworkEndian::write_u16(&mut header[5..7], u16::from(config.aead()));
+    header
+}
+
+/// Construct the HPKE info from the label, a zero byte, and the wire header.
+fn build_info<const N: usize>(label: &[u8], header: &[u8]) -> [u8; N] {
+    let mut info = [0; N];
+    info[..label.len()].copy_from_slice(label);
+    info[label.len() + 1..].copy_from_slice(header);
+    trace!("HPKE info: {}", hex::encode(info));
+    info
 }
 
 /// This is the sort of information we expect to receive from the receiver.
@@ -115,8 +117,7 @@ impl ClientRequest {
     /// Reads an encoded configuration and constructs a single use client sender.
     /// See `KeyConfig::decode` for the structure details.
     pub fn from_encoded_config(encoded_config: &[u8]) -> Res<Self> {
-        let mut config = KeyConfig::decode(encoded_config)?;
-        Self::from_config(&mut config)
+        Self::from_decoded_config(KeyConfig::decode(encoded_config)?)
     }
 
     /// Reads an encoded list of configurations and constructs a single use client sender
@@ -124,38 +125,43 @@ impl ClientRequest {
     /// if the list has no supported X-Wing configuration.
     /// See `KeyConfig::decode_list` for the structure details.
     pub fn from_encoded_config_list(encoded_config_list: &[u8]) -> Res<Self> {
-        let mut configs = KeyConfig::decode_list(encoded_config_list)?;
-        let config = configs
-            .iter_mut()
-            .min_by_key(|config| config.kem != hpke::Kem::XWing)
-            .ok_or(Error::Unsupported)?;
-        Self::from_config(config)
+        let mut preferred: Option<KeyConfig> = None;
+        KeyConfig::visit_list(encoded_config_list, |config| {
+            if preferred.as_ref().is_none_or(|current| {
+                current.kem != hpke::Kem::XWing && config.kem == hpke::Kem::XWing
+            }) {
+                preferred = Some(config);
+            }
+        })?;
+        Self::from_decoded_config(preferred.ok_or(Error::Unsupported)?)
+    }
+
+    fn from_decoded_config(config: KeyConfig) -> Res<Self> {
+        Ok(Self {
+            key_id: config.key_id,
+            config: config.select(config.symmetric[0])?,
+            pk: config.pk,
+        })
     }
 
     /// Encapsulate a request.  This consumes this object.
     /// This produces a response handler and the bytes of an encapsulated request.
     pub fn encapsulate(self, request: &[u8]) -> Res<(Vec<u8>, ClientResponse)> {
-        // Build the info, which contains the message header.
-        let info = build_info(INFO_REQUEST, self.key_id, self.config)?;
+        let header = request_header(self.key_id, self.config);
+        let info = build_info::<REQUEST_INFO_LEN>(INFO_REQUEST, &header);
         let mut hpke = HpkeS::new(self.config, &self.pk, &info)?;
-
-        let header = Vec::from(&info[INFO_REQUEST.len() + 1..]);
-        debug_assert_eq!(header.len(), REQUEST_HEADER_LEN);
 
         let extra = hpke.config().kem().n_enc() + hpke.config().aead().n_t() + request.len();
         let expected_len = header.len() + extra;
 
-        let mut enc_request = header;
-        enc_request.reserve_exact(extra);
+        let mut enc_request = Vec::with_capacity(expected_len);
+        enc_request.extend_from_slice(&header);
 
-        let enc = hpke.enc()?;
-        enc_request.extend_from_slice(&enc);
-
-        let mut ct = hpke.seal(&[], request)?;
-        enc_request.append(&mut ct);
+        enc_request.extend_from_slice(hpke.enc()?);
+        hpke.seal_into(&[], request, &mut enc_request)?;
 
         debug_assert_eq!(expected_len, enc_request.len());
-        Ok((enc_request, ClientResponse::new(hpke, enc)))
+        Ok((enc_request, ClientResponse { hpke }))
     }
 
     #[cfg(feature = "stream")]
@@ -189,25 +195,6 @@ impl Server {
         &self.config
     }
 
-    fn decode_request_header(&self, r: &mut Cursor<&[u8]>, label: &[u8]) -> Res<(HpkeR, Vec<u8>)> {
-        let config = self.config.decode_hpke_config(r)?;
-        let info = build_info(label, self.config.key_id, config)?;
-
-        let mut enc = vec![0; config.kem().n_enc()];
-        r.read_exact(&mut enc)?;
-
-        Ok((
-            HpkeR::new(
-                config,
-                &self.config.pk,
-                self.config.sk.as_ref().unwrap(),
-                &enc,
-                &info,
-            )?,
-            enc,
-        ))
-    }
-
     /// Remove encapsulation on a request.
     /// # Panics
     /// Not as a consequence of this code, but Rust won't know that for sure.
@@ -215,11 +202,21 @@ impl Server {
         if enc_request.len() <= REQUEST_HEADER_LEN {
             return Err(Error::Truncated);
         }
-        let mut r = Cursor::new(enc_request);
-        let (mut hpke, enc) = self.decode_request_header(&mut r, INFO_REQUEST)?;
-
-        let request = hpke.open(&[], &enc_request[usize::try_from(r.position())?..])?;
-        Ok((request, ServerResponse::new(&hpke, &enc)?))
+        let (header, payload) = enc_request.split_at(REQUEST_HEADER_LEN);
+        let config = self.config.decode_hpke_config(header)?;
+        let (enc, ciphertext) = payload
+            .split_at_checked(config.kem().n_enc())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        let info = build_info::<REQUEST_INFO_LEN>(INFO_REQUEST, header);
+        let mut hpke = HpkeR::new(
+            config,
+            &self.config.pk,
+            self.config.sk.as_ref().unwrap(),
+            enc,
+            &info,
+        )?;
+        let request = hpke.open(&[], ciphertext)?;
+        Ok((request, ServerResponse::new(&hpke, enc)?))
     }
 
     /// Remove encapsulation on a streamed request.
@@ -238,11 +235,16 @@ fn export_secret<E: Exporter>(exp: &E, label: &[u8], cfg: HpkeConfig) -> Res<Sym
 }
 
 fn make_aead(mode: Mode, cfg: HpkeConfig, secret: &SymKey, enc: &[u8], nonce: &[u8]) -> Res<Aead> {
-    let mut salt = enc.to_vec();
-    salt.extend_from_slice(nonce);
+    let mut salt = [0; hpke::Kem::XWing.n_enc() + MAX_ENTROPY];
+    let salt = salt
+        .get_mut(..enc.len() + nonce.len())
+        .ok_or(Error::Internal)?;
+    let (enc_salt, nonce_salt) = salt.split_at_mut(enc.len());
+    enc_salt.copy_from_slice(enc);
+    nonce_salt.copy_from_slice(nonce);
 
     let hkdf = Hkdf::new(cfg.kdf());
-    let prk = hkdf.extract(&salt, secret)?;
+    let prk = hkdf.extract(salt, secret)?;
 
     let key = hkdf.expand_key(&prk, INFO_KEY, KeyMechanism::Aead(cfg.aead()))?;
     let iv = hkdf.expand_data(&prk, INFO_NONCE, cfg.aead().n_n())?;
@@ -297,18 +299,10 @@ impl std::fmt::Debug for ServerResponse {
 #[cfg(feature = "client")]
 pub struct ClientResponse {
     hpke: HpkeS,
-    enc: Vec<u8>,
 }
 
 #[cfg(feature = "client")]
 impl ClientResponse {
-    /// Private method for constructing one of these.
-    /// Doesn't do anything because we don't have the nonce yet, so
-    /// the work that can be done is limited.
-    fn new(hpke: HpkeS, enc: Vec<u8>) -> Self {
-        Self { hpke, enc }
-    }
-
     /// Consume this object by decapsulating a response.
     pub fn decapsulate(self, enc_response: &[u8]) -> Res<Vec<u8>> {
         let mid = entropy(self.hpke.config());
@@ -320,7 +314,7 @@ impl ClientResponse {
             Mode::Decrypt,
             self.hpke.config(),
             &export_secret(&self.hpke, LABEL_RESPONSE, self.hpke.config())?,
-            &self.enc,
+            self.hpke.enc()?,
             response_nonce,
         )?;
         aead.open(&[], ct) // 0 is the sequence number
@@ -571,8 +565,14 @@ mod test {
         init();
         let public_key = super::xwing_kat::vector_field("pkRm");
         // The length-prefixed key configuration advertises HKDF-SHA256 and ChaCha20-Poly1305.
+        let length = u16::try_from(3 + public_key.len() + 6)
+            .unwrap()
+            .to_be_bytes();
+        let kem = u16::from(Kem::XWing).to_be_bytes();
         let xwing = [
-            &[0x04, 0xc9, KEY_ID + 1, 0x64, 0x7a],
+            length.as_slice(),
+            &[KEY_ID + 1],
+            &kem,
             public_key.as_slice(),
             &[0, 4, 0, 1, 0, 3],
         ]
@@ -590,6 +590,10 @@ mod test {
             let (request, _) = client.encapsulate(REQUEST).unwrap();
             assert_eq!(request[..3], expected[2..5]);
         }
+        assert!(matches!(
+            ClientRequest::from_encoded_config_list(&[xwing, &classical, &[0, 1]].concat()),
+            Err(Error::Truncated)
+        ));
         if !xwing_supported {
             assert!(matches!(
                 ClientRequest::from_encoded_config_list(xwing),
