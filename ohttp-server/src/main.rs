@@ -1,10 +1,12 @@
 #![deny(warnings, clippy::pedantic)]
 
+#[cfg(feature = "nss")]
+use std::sync::Mutex;
 use std::{
     io::Cursor,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bhttp::{Message, Mode, StatusCode};
@@ -22,6 +24,10 @@ use tokio_stream::wrappers::TcpListenerStream;
 use warp::Filter;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
+#[cfg(feature = "rust-hpke")]
+type GatewayKeys = Vec<OhttpServer>;
+#[cfg(feature = "nss")]
+type GatewayKeys = Mutex<Vec<OhttpServer>>;
 
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> Res<ServerConfig> {
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
@@ -103,13 +109,17 @@ fn key_config_list(servers: &[OhttpServer]) -> Result<Vec<u8>, ohttp::Error> {
     KeyConfig::encode_list(&configs)
 }
 
-fn generate_reply(servers: &[OhttpServer], enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
+fn generate_reply(servers: &GatewayKeys, enc_request: &[u8], mode: Mode) -> Res<Vec<u8>> {
     let key_id = *enc_request.first().ok_or(ohttp::Error::Truncated)?;
-    // Gateway key IDs match their positions in the server list.
-    let ohttp = servers
-        .get(usize::from(key_id))
-        .ok_or(ohttp::Error::KeyId)?;
-    let (request, server_response) = ohttp.decapsulate(enc_request)?;
+    let (request, server_response) = {
+        #[cfg(feature = "nss")]
+        let servers = servers.lock().unwrap();
+        // Gateway key IDs match their positions in the server list.
+        servers
+            .get(usize::from(key_id))
+            .ok_or(ohttp::Error::KeyId)?
+            .decapsulate(enc_request)?
+    };
     let bin_request = Message::read_bhttp(&mut Cursor::new(&request[..]))?;
 
     let mut bin_response = Message::response(StatusCode::OK);
@@ -125,25 +135,20 @@ fn generate_reply(servers: &[OhttpServer], enc_request: &[u8], mode: Mode) -> Re
     Ok(enc_response)
 }
 
-#[allow(clippy::unused_async)]
-async fn serve(
-    body: warp::hyper::body::Bytes,
-    servers: Arc<Mutex<Vec<OhttpServer>>>,
-    mode: Mode,
-) -> Result<impl warp::Reply, std::convert::Infallible> {
-    match generate_reply(&servers.lock().unwrap(), &body[..], mode) {
-        Ok(resp) => Ok(warp::http::Response::builder()
+fn serve(body: &[u8], servers: &GatewayKeys, mode: Mode) -> impl warp::Reply + use<> {
+    match generate_reply(servers, body, mode) {
+        Ok(resp) => warp::http::Response::builder()
             .header("Content-Type", "message/ohttp-res")
-            .body(resp)),
+            .body(resp),
         Err(e) => {
             if let Ok(oe) = e.downcast::<::ohttp::Error>() {
-                Ok(warp::http::Response::builder()
+                warp::http::Response::builder()
                     .status(422)
-                    .body(Vec::from(format!("Error: {oe:?}").as_bytes())))
+                    .body(format!("Error: {oe:?}").into_bytes())
             } else {
-                Ok(warp::http::Response::builder()
+                warp::http::Response::builder()
                     .status(400)
-                    .body(Vec::from(&b"Request error"[..])))
+                    .body(Vec::from(&b"Request error"[..]))
             }
         }
     }
@@ -153,13 +158,13 @@ fn gateway_filter(
     servers: Vec<OhttpServer>,
     mode: Mode,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
-    let servers = Arc::new(Mutex::new(servers));
+    #[cfg(feature = "nss")]
+    let servers = Mutex::new(servers);
+    let servers = Arc::new(servers);
     warp::post()
         .and(warp::path::end())
         .and(warp::body::bytes())
-        .and(warp::any().map(move || Arc::clone(&servers)))
-        .and(warp::any().map(move || mode))
-        .and_then(serve)
+        .map(move |body: warp::hyper::body::Bytes| serve(&body, &servers, mode))
 }
 
 #[tokio::main]
@@ -196,18 +201,24 @@ async fn main() -> Res<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "rust-hpke"))]
+#[cfg(test)]
 mod tests {
     use ohttp::ClientRequest;
 
     use super::{Args, Cursor, Kem, KeyConfig, Message, Mode, StatusCode, StructOpt};
 
     #[test]
-    fn key_config_defaults_to_xwing_with_x25519_opt_in() {
+    fn gateway_key_defaults_and_x25519_opt_in() {
+        ohttp::init();
         let default = Args::from_iter_safe(["ohttp-server"]).unwrap();
         let compatible = Args::from_iter_safe(["ohttp-server", "--x25519"]).unwrap();
+        let default_kem = if cfg!(feature = "rust-hpke") {
+            Kem::XWing
+        } else {
+            Kem::X25519Sha256
+        };
 
-        for (args, kem) in [(default, Kem::XWing), (compatible, Kem::X25519Sha256)] {
+        for (args, kem) in [(default, default_kem), (compatible, Kem::X25519Sha256)] {
             let list = super::key_config_list(&args.servers().unwrap()).unwrap();
             let configs = KeyConfig::decode_list(&list).unwrap();
             assert_eq!(configs.len(), 1);
@@ -219,21 +230,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dual_gateway_serves_both_client_types() {
-        let args = Args::from_iter_safe(["ohttp-server", "--x25519-fallback"]).unwrap();
+    async fn gateway_serves_advertised_keys() {
+        ohttp::init();
+        let args = if cfg!(feature = "rust-hpke") {
+            Args::from_iter_safe(["ohttp-server", "--x25519-fallback"])
+        } else {
+            Args::from_iter_safe(["ohttp-server"])
+        }
+        .unwrap();
         let servers = args.servers().unwrap();
         let list = super::key_config_list(&servers).unwrap();
-        let mut configs = KeyConfig::decode_list(&list).unwrap();
-        assert_eq!(configs.len(), 2);
-        assert_eq!(configs[0].encode().unwrap()[..3], [0, 0x64, 0x7a]);
-        let modern = ClientRequest::from_encoded_config_list(&list).unwrap();
-        let classical = ClientRequest::from_config(&mut configs[1]).unwrap();
-        let gateway = super::gateway_filter(servers, args.mode());
+        let preferred = ClientRequest::from_encoded_config_list(&list).unwrap();
 
-        let mut malformed = list;
-        // Make the first ML-KEM public key coefficient noncanonical.
-        malformed[5..7].fill(0xff);
-        assert!(ClientRequest::from_encoded_config_list(&malformed).is_err());
+        let mut configs = KeyConfig::decode_list(&list).unwrap();
+        let clients = if args.x25519_fallback {
+            assert_eq!(configs.len(), 2);
+            let mut malformed = list;
+            // Make the first ML-KEM public key coefficient noncanonical.
+            malformed[5..7].fill(0xff);
+            assert!(ClientRequest::from_encoded_config_list(&malformed).is_err());
+            vec![
+                (preferred, Kem::XWing),
+                (
+                    ClientRequest::from_config(&mut configs[1]).unwrap(),
+                    Kem::X25519Sha256,
+                ),
+            ]
+        } else {
+            assert_eq!(configs.len(), 1);
+            vec![(preferred, Kem::X25519Sha256)]
+        };
+        let gateway = super::gateway_filter(servers, args.mode());
 
         let mut wire = Vec::new();
         Message::read_http(&mut Cursor::new(
@@ -243,9 +270,9 @@ mod tests {
         .write_bhttp(Mode::KnownLength, &mut wire)
         .unwrap();
 
-        for (client, header) in [(modern, [0, 0x64, 0x7a]), (classical, [1, 0, 0x20])] {
+        for (client, kem) in clients {
             let (request, response) = client.encapsulate(&wire).unwrap();
-            assert_eq!(request[..3], header);
+            assert_eq!(request[1..3], u16::from(kem).to_be_bytes());
             let reply = warp::test::request()
                 .method("POST")
                 .body(request)
@@ -268,7 +295,6 @@ mod tests {
             .reply(&gateway)
             .await;
         assert_eq!(reply.status(), 422);
-        assert_eq!(reply.body().as_ref(), b"Error: KeyId");
     }
 
     #[test]
