@@ -548,8 +548,8 @@ impl ChunkReader {
                 output.copy_from_slice(&pt[..output.len()]);
                 // Buffer any undelivered cleartext data.
                 *self = Self::CleartextData {
-                    buf: pt[output.len()..].to_vec(),
-                    offset: 0,
+                    buf: pt,
+                    offset: output.len(),
                     last,
                 };
                 output.len()
