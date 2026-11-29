@@ -36,7 +36,13 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
-          components: rustfmt, clippy, llvm-tools-preview
+          components: clippy
+
+      - name: Check formatting
+        if: matrix.rust == 'stable' && matrix.hpke == 'rust-hpke' && matrix.stream.name == 'stream-on'
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all -- --check --config imports_granularity=Crate
 
       - name: Install Build Prerequisites for NSS
         if: matrix.hpke == 'nss'
@@ -69,25 +75,28 @@ jobs:
           git clone --depth 1 https://github.com/mozilla/nss "$NSS_DIR"
           echo "LD_LIBRARY_PATH=${{ github.workspace }}/dist/Debug/lib" >> "$GITHUB_ENV"
 
-      - name: Build
-        run: |
-          cargo +${{ matrix.rust }} build --tests --no-default-features --features client,server,${{ matrix.hpke }}${{ matrix.stream.features }}
-
       - name: Run Tests
         run: |
-          cargo +${{ matrix.rust }} test --no-default-features --features client,server,${{ matrix.hpke }}${{ matrix.stream.features }}
+          cargo +${{ matrix.rust }} test --workspace --no-default-features --features client,server,${{ matrix.hpke }}${{ matrix.stream.features }}
+
+      - name: Check standalone BHTTP
+        if: matrix.rust == 'stable' && matrix.hpke == 'rust-hpke' && matrix.stream.name == 'stream-on'
+        run: |
+          cargo test -p bhttp --no-default-features
+          cargo test -p bhttp --no-default-features --features stream
 
       - name: Check isolated OHTTP feature sets
         run: |
           cargo +${{ matrix.rust }} check -p ohttp --no-default-features --features ${{ matrix.hpke }}${{ matrix.stream.features }},client
           cargo +${{ matrix.rust }} check -p ohttp --no-default-features --features ${{ matrix.hpke }}${{ matrix.stream.features }},server
 
-      - name: Check formatting
-        if: ${{ success() || failure() }}
-        run: |
-          cargo +${{ matrix.rust }} fmt --all -- --check --config imports_granularity=Crate
-
       - name: Clippy
         if: ${{ success() || failure() }}
         run: |
           cargo +${{ matrix.rust }} clippy --tests --no-default-features --features client,server,${{ matrix.hpke }}${{ matrix.stream.features }}
+
+      - name: Test system NSS
+        if: matrix.rust == 'stable' && matrix.hpke == 'nss' && matrix.stream.name == 'stream-on'
+        run: |
+          sudo apt-get install -y --no-install-recommends libnss3-dev
+          env -u NSS_DIR -u LD_LIBRARY_PATH cargo test -p ohttp --no-default-features --features nss,client,server,stream --lib -- request_from_config_list request_response published_xwing
