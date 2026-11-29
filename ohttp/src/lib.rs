@@ -155,14 +155,13 @@ impl ClientRequest {
         let mut enc_request = Vec::with_capacity(expected_len);
         enc_request.extend_from_slice(&header);
 
-        let enc = hpke.enc()?;
-        enc_request.extend_from_slice(&enc);
+        enc_request.extend_from_slice(hpke.enc()?);
 
         let mut ct = hpke.seal(&[], request)?;
         enc_request.append(&mut ct);
 
         debug_assert_eq!(expected_len, enc_request.len());
-        Ok((enc_request, ClientResponse::new(hpke, enc)))
+        Ok((enc_request, ClientResponse { hpke }))
     }
 
     #[cfg(feature = "stream")]
@@ -296,18 +295,10 @@ impl std::fmt::Debug for ServerResponse {
 #[cfg(feature = "client")]
 pub struct ClientResponse {
     hpke: HpkeS,
-    enc: Vec<u8>,
 }
 
 #[cfg(feature = "client")]
 impl ClientResponse {
-    /// Private method for constructing one of these.
-    /// Doesn't do anything because we don't have the nonce yet, so
-    /// the work that can be done is limited.
-    fn new(hpke: HpkeS, enc: Vec<u8>) -> Self {
-        Self { hpke, enc }
-    }
-
     /// Consume this object by decapsulating a response.
     pub fn decapsulate(self, enc_response: &[u8]) -> Res<Vec<u8>> {
         let mid = entropy(self.hpke.config());
@@ -319,7 +310,7 @@ impl ClientResponse {
             Mode::Decrypt,
             self.hpke.config(),
             &export_secret(&self.hpke, LABEL_RESPONSE, self.hpke.config())?,
-            &self.enc,
+            self.hpke.enc()?,
             response_nonce,
         )?;
         aead.open(&[], ct) // 0 is the sequence number
